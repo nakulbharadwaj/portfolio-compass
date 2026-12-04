@@ -53,6 +53,7 @@ snapshot file is needed — the previous close arrives with the quote.
 | `run-check.ps1` | Wrapper invoked by Task Scheduler. Resolves the Claude binary, feeds it the prompt, writes the log. |
 | `send-email.ps1` | Sends one email through the Brevo API. Used by the alert path and reusable standalone. |
 | `brevo.key` | Brevo API key. Send-only scope. Never printed, never placed on a command line. |
+| `claude-token.key` | Optional. A long-lived Claude Code auth token from `claude setup-token`, used in place of the CLI's normal browser-session login so this stops silently expiring every few weeks. Same handling as `brevo.key` — never printed, never on a command line. If absent, `run-check.ps1` falls back to the CLI's existing login. |
 | `state.json` | Written by the alert logic: `{"date":"YYYY-MM-DD","last_band":N}`. Suppresses duplicate alerts within a day. |
 | `health.json` | Written by the health check: `{"consecutive_fails":N,"alert_sent_at":"<ISO-8601>"}`. Tracks the checker's own uptime, separate from `state.json`. |
 | `run-tests.ps1` | Test suite. See below. |
@@ -160,6 +161,44 @@ just wait for the next poll) to see the RECOVERED email too.
 
 ---
 
+## Two more incidents (2026-12-03) — both caught, one needs a human step
+
+**The CLI's own sign-in expired**, not the Robinhood connector this time. Every
+failed run printed: *"this sign-in may have ended between 2026-11-20 and
+2026-11-23... run `claude auth login`, or use `claude setup-token` for unattended
+jobs."* The health check worked exactly as designed — it emailed a DOWN alert —
+but the browser-session-based login the CLI uses by default is fundamentally not
+built for a script that runs unattended for months, and it will expire again.
+
+**The fix:** a long-lived token instead of a session that quietly dies.
+```powershell
+claude setup-token
+```
+Run this yourself, in a normal interactive terminal — it opens a browser and is
+not something a script should do on your behalf. It prints a token and does **not**
+save it anywhere; copy it into a new file:
+```powershell
+[System.IO.File]::WriteAllText("$env:LOCALAPPDATA\portfolio-digest\claude-token.key", "<paste the token>", (New-Object System.Text.UTF8Encoding($false)))
+```
+`run-check.ps1` picks it up automatically from there on the next run — nothing
+else to configure. `run-tests.ps1` validates its format once it exists (T19) and
+confirms the wiring itself is in place either way (T18). No token saved yet is a
+perfectly fine, working state; it just means every ~1-2 months the login can
+silently lapse again until this is done.
+
+**Separately, the schedule itself had drifted an hour** — firing at 8:30am instead
+of 9:30am. The trigger had been created as a "Once + Repetition" type, which
+Windows Task Scheduler stores as a frozen instant rather than a true "9:30am
+local" rule; it doesn't get reinterpreted across a DST change, so the November
+fall-back silently shifted it. Fixed by switching to a genuine **Weekly** trigger
+(evaluated by wall-clock day/time, not a frozen instant), which should hold
+through the March 2027 transition too. T07 now asserts the stored start time is
+exactly 09:30, regardless of its UTC offset, so a future drift — on this trigger
+or a differently-shaped replacement — gets caught by the test suite rather than
+silently costing another hour of coverage each afternoon.
+
+---
+
 ## Configuration
 
 **Threshold** — `check-prompt.md`, Step 2. The `1` in "abs(band) >= 1" is the only
@@ -224,6 +263,11 @@ powershell -ExecutionPolicy Bypass -File run-check.ps1 -HealthTest
 
 ## Troubleshooting
 
+**Log shows `this sign-in may have ended` or `ERROR: ... claude auth login`** —
+the Claude Code CLI's own account session expired (not Robinhood, not Brevo).
+Generate a `claude-token.key` per the incident writeup above — the durable fix —
+or run `claude auth login` interactively for a quick but temporary one.
+
 **No emails at all** — check today's log first. If runs are absent entirely, the
 task may be disabled or you were logged out; if they say `NO ALERT`, the system is
 working and the market simply hasn't moved 1%. If you've gone 45+ minutes during
@@ -273,7 +317,13 @@ and re-allowlist the IP.
    ```
    Then `/mcp` and sign in. User scope matters — a project-scoped server can be
    invisible to a run started from a different working directory.
-6. Register the scheduled task:
+6. **Recommended:** generate a long-lived auth token so the CLI's own login
+   doesn't silently expire in a few weeks (see the incident above). Run
+   `claude setup-token` yourself, interactively — it opens a browser — then save
+   the token it prints to `claude-token.key` next to `brevo.key`, same format (no
+   BOM, no trailing newline). Skipping this is fine to start; `run-check.ps1`
+   falls back to the CLI's normal login either way.
+7. Register the scheduled task:
    ```powershell
    $a = New-ScheduledTaskAction -Execute "powershell.exe" `
         -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$env:LOCALAPPDATA\portfolio-digest\run-check.ps1`""
@@ -284,8 +334,9 @@ and re-allowlist the IP.
    Register-ScheduledTask -TaskName "Portfolio 1pct Alert" -Action $a -Trigger $t `
         -Settings (New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable) -Force
    ```
-7. Confirm everything: `powershell -ExecutionPolicy Bypass -File run-tests.ps1`
-   should report 13 passed. Add `-Live` for the full 16.
+8. Confirm everything: `powershell -ExecutionPolicy Bypass -File run-tests.ps1`
+   should report 15 passed (16 once `claude-token.key` exists). Add `-Live` for
+   the full set, three real emails sent.
 
 ## Known limitations
 

@@ -91,8 +91,26 @@ else {
                 "Bash"
             ) -join ","
 
+            # Prefer a long-lived token over the CLI's normal browser-session login, which
+            # silently expires every few weeks and breaks every unattended run until
+            # someone notices (exactly what happened 2026-11-20ish to 2026-12-03 - the
+            # health check below did its job and emailed about it, but the fix still
+            # needs a human). Generate one once with `claude setup-token` (interactive,
+            # opens a browser - this script cannot do it) and save the result, nothing
+            # else, to claude-token.key in this folder. If that file isn't there yet,
+            # this falls back to whatever auth the CLI already has - nothing breaks.
+            $tokenFile = Join-Path $root "claude-token.key"
+            $usingToken = $false
+            if (Test-Path $tokenFile) {
+                $tok = [System.IO.File]::ReadAllText($tokenFile).Trim()
+                if (-not [string]::IsNullOrWhiteSpace($tok)) {
+                    $env:CLAUDE_CODE_OAUTH_TOKEN = $tok
+                    $usingToken = $true
+                }
+            }
+
             $exeVersion = Split-Path (Split-Path (Split-Path (Split-Path $exe -Parent) -Parent) -Parent) -Leaf
-            Write-Log "start (claude: $exeVersion)"
+            Write-Log "start (claude: $exeVersion, auth: $(if ($usingToken) {'setup-token'} else {'CLI login'}))"
             try {
                 $out = $prompt | & $exe -p --allowedTools $tools --output-format text 2>&1
                 $text = ($out | Out-String).Trim()

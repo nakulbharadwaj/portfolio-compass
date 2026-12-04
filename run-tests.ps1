@@ -143,8 +143,18 @@ Test-Case -Id "T07" -Name "scheduled task registered and correct" -Body {
     Assert ($trig.Repetition.Interval -eq "PT15M") ("poll interval is " + $trig.Repetition.Interval + ", expected PT15M")
     Assert ($trig.Repetition.Duration -eq "PT6H30M") ("poll window is " + $trig.Repetition.Duration + ", expected PT6H30M")
     Assert ($trig.DaysOfWeek -eq 62) ("days bitmask is " + $trig.DaysOfWeek + ", expected 62 for Mon-Fri")
+    # Regression guard: a "Once + Repetition" trigger (the original shape this task
+    # was created with) stores StartBoundary as a fixed instant, not a true "9:30am
+    # local" rule - Windows doesn't reinterpret it across a DST change, so after
+    # the Nov 2026 fall-back it silently started firing at 8:30am. Caught live on
+    # 2026-12-03; fixed by switching to a Weekly trigger, which is evaluated by
+    # wall-clock day/time rather than a frozen instant. Check the raw hour:minute
+    # stored in StartBoundary regardless of its UTC offset - that's the number
+    # that actually drifted.
+    $startLocal = [DateTimeOffset]::Parse($trig.StartBoundary)
+    Assert ($startLocal.Hour -eq 9 -and $startLocal.Minute -eq 30) ("trigger start time is " + $startLocal.ToString("HH:mm") + ", expected 09:30 - this drifts across a DST change for some trigger shapes; see README Troubleshooting")
     $next = (Get-ScheduledTaskInfo -TaskName "Portfolio 1pct Alert").NextRunTime
-    "$($t.State), every 15m, next $next"
+    "$($t.State), every 15m from $($startLocal.ToString('HH:mm')), next $next"
 }
 
 Test-Case -Id "T08" -Name "state file round-trips" -Body {
@@ -297,6 +307,29 @@ Test-Case -Id "T17" -Name "move explanation distinguishes ETFs from stocks" -Bod
     Assert ($p -match [regex]::Escape("Stock-specific moves")) "the email's Why section no longer groups stock moves separately from ETF moves"
     Assert ($p -match [regex]::Escape("ETF / fund moves")) "the email's Why section no longer groups ETF moves separately from stock moves"
     "breadth read, type classification, and grouped Why section all present"
+}
+
+# ------------------------------------------------------------- CLI auth ----
+
+Test-Case -Id "T18" -Name "long-lived auth token is wired up, with a safe fallback" -Body {
+    $r = Get-Content (Join-Path $root "run-check.ps1") -Raw
+    Assert ($r -match [regex]::Escape('claude-token.key')) "the setup-token file path is missing"
+    Assert ($r -match [regex]::Escape('CLAUDE_CODE_OAUTH_TOKEN')) "the token is not being set as CLAUDE_CODE_OAUTH_TOKEN"
+    Assert ($r -match [regex]::Escape('if (Test-Path $tokenFile)')) "there's no graceful fallback to CLI login when the token file is absent"
+    "token wiring present, falls back to CLI login if claude-token.key is absent"
+}
+
+Test-Case -Id "T19" -Name "claude-token.key is well-formed, if present" `
+    -Skip:(-not (Test-Path (Join-Path $root "claude-token.key"))) `
+    -SkipReason "claude-token.key not created yet - run 'claude setup-token' (interactive) to generate one" -Body {
+    $p = Join-Path $root "claude-token.key"
+    $bytes = [System.IO.File]::ReadAllBytes($p)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191)
+    Assert (-not $hasBom) "file has a UTF-8 BOM, which would corrupt the token"
+    $tok = [System.IO.File]::ReadAllText($p)
+    Assert ($tok -eq $tok.Trim()) "token has leading or trailing whitespace"
+    Assert ($tok.Length -ge 20) ("token is implausibly short: " + $tok.Length + " chars")
+    "" + $tok.Length + " chars, no BOM"
 }
 
 # ---------------------------------------------------------------- summary ----
